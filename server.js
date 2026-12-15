@@ -65,11 +65,30 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (req.method === "GET" && url.pathname.startsWith("/session/")) {
+    const code = normalizeCode(url.pathname.slice("/session/".length));
+    const room = rooms.get(code);
+    if (!room || room.state === "CLOSED") {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not_found" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      code: room.code,
+      state: room.state,
+      pilots: room.peers.size,
+      max_pilots: room.maxPilots,
+      build: room.build,
+    }));
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/sessions") {
     const buildFilter = url.searchParams.get("build") || "";
     const list = [];
     for (const room of rooms.values()) {
-      if (room.state !== "LOBBY") continue;
+      if (room.state === "CLOSED" || room.peers.size >= room.maxPilots) continue;
       if (buildFilter && room.build && room.build !== buildFilter) continue;
       list.push({
         code: room.code,
