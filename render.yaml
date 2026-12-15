@@ -3,6 +3,10 @@ services:
     name: ironreach-relay
     runtime: node
     plan: free
+    rootDir: relay
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /health
+    envVars:
+      - key: DISCORD_WEBHOOK_URL
+        sync: false

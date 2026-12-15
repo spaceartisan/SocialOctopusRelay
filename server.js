@@ -7,9 +7,15 @@ const { WebSocketServer, WebSocket } = require("ws");
 const PORT = Number(process.env.PORT || 8787);
 const CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const DEFAULT_MAX_PILOTS = 8;
+const MAX_REPORT_BYTES = 4 * 1024 * 1024;
+const REPORT_MIN_INTERVAL_MS = 25 * 1000;
+const REPORT_WINDOW_MS = 5 * 60 * 1000;
+const REPORT_MAX_PER_WINDOW = 3;
 
 /** @type {Map<string, { code: string, hostName: string, build: string, maxPilots: number, state: string, hostWs: WebSocket, peers: Map<number, WebSocket> }>} */
 const rooms = new Map();
+/** @type {Map<string, { last: number, times: number[] }>} */
+const reportLimits = new Map();
 
 function randomCode(len = 8) {
   for (let tries = 0; tries < 64; tries++) {
@@ -46,9 +52,46 @@ function normalizeCode(raw) {
     .slice(0, 8);
 }
 
-const server = http.createServer((req, res) => {
+function getDiscordWebhook() {
+  const url = String(process.env.DISCORD_WEBHOOK_URL || "").trim();
+  if (
+    url.startsWith("https://discord.com/api/webhooks/") ||
+    url.startsWith("https://discordapp.com/api/webhooks/") ||
+    url.startsWith("http://127.0.0.1:") ||
+    url.startsWith("http://localhost:")
+  ) {
+    return url;
+  }
+  return "";
+}
+
+function checkReportRateLimit(ip) {
+  const now = Date.now();
+  for (const [k, v] of reportLimits.entries()) {
+    if (now - v.last > REPORT_WINDOW_MS) {
+      reportLimits.delete(k);
+    }
+  }
+  let entry = reportLimits.get(ip);
+  if (!entry) {
+    entry = { last: 0, times: [] };
+    reportLimits.set(ip, entry);
+  }
+  entry.times = entry.times.filter((t) => now - t < REPORT_WINDOW_MS);
+  if (entry.last && now - entry.last < REPORT_MIN_INTERVAL_MS) {
+    return false;
+  }
+  if (entry.times.length >= REPORT_MAX_PER_WINDOW) {
+    return false;
+  }
+  entry.last = now;
+  entry.times.push(now);
+  return true;
+}
+
+const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
   if (req.method === "OPTIONS") {
@@ -101,6 +144,84 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(list));
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/report") {
+    const webhook = getDiscordWebhook();
+    if (!webhook) {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "reports_disabled" }));
+      return;
+    }
+
+    const fwd = String(req.headers["x-forwarded-for"] || "");
+    const ip = (fwd ? fwd.split(",")[0].trim() : "") || req.socket.remoteAddress || "unknown";
+    if (!checkReportRateLimit(ip)) {
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "rate_limited" }));
+      return;
+    }
+
+    const contentType = String(req.headers["content-type"] || "");
+    if (!contentType.toLowerCase().startsWith("multipart/form-data;")) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_content_type" }));
+      return;
+    }
+
+    const chunks = [];
+    let total = 0;
+    let tooBig = false;
+    await new Promise((resolve) => {
+      req.on("data", (chunk) => {
+        if (tooBig) return;
+        total += chunk.length;
+        if (total > MAX_REPORT_BYTES) {
+          tooBig = true;
+          req.destroy();
+          resolve();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", resolve);
+      req.on("error", resolve);
+    });
+
+    if (tooBig) {
+      if (!res.writableEnded) {
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "payload_too_large" }));
+      }
+      return;
+    }
+
+    const body = Buffer.concat(chunks);
+    const targetUrl = webhook.includes("?") ? webhook : `${webhook}?wait=true`;
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: "POST",
+        headers: { "Content-Type": contentType },
+        body,
+        signal: AbortSignal.timeout(30000),
+      });
+      if (upstream.ok) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } else if (upstream.status === 429) {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "rate_limited" }));
+      } else {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_failed" }));
+      }
+    } catch (_) {
+      if (!res.writableEnded) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_failed" }));
+      }
+    }
     return;
   }
 
